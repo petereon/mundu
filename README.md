@@ -274,6 +274,12 @@ text over an open vocabulary, but the tool description enumerates the seeded set
 reaches for an existing type first. `valid_from` defaults to now and is **refused**, not
 clamped, more than 60 s in the future.
 
+`supersedes_edge_id` names an older fact this one replaces — a handover, a swapped
+dependency — by the `edge_id` a search returned; see [Supersession](#supersession). A name
+that does not qualify rejects its own item, with the `edge_id` in place of a `node_id`:
+`unknown_superseded_edge`, `superseded_edge_not_current`, `superseded_edge_unrelated` or
+`superseded_edge_not_older`.
+
 ### `search_knowledge_graph`
 
 ```jsonc
@@ -449,7 +455,8 @@ Direction is not a matter of degree.
 
 Driven by the type's cardinality, and ordered by `valid_from` rather than by arrival:
 
-- **`many`** — always appends. `A USES B` and `A USES C` are both legitimately true.
+- **`many`** — appends. `A USES B` and `A USES C` are both legitimately true, so nothing
+  closes unless the write names what it replaces (below).
 - **`one`, incoming later than the incumbent** — incoming becomes active; the incumbent
   gets `status = superseded`, `valid_until = incoming.valid_from`, and
   `superseded_by_edge_id`.
@@ -461,6 +468,15 @@ Each edge is written in its own transaction, taking `FOR NO KEY UPDATE` on the s
 row before reading the incumbent, so two concurrent writers of the same `one`-cardinality
 fact cannot both win. `FOR NO KEY UPDATE` rather than `FOR UPDATE` to avoid deadlocking
 against foreign-key checks on reciprocal writes.
+
+**Or named by the writer.** A `many` type has no incumbent, so "Alice owns Phoenix" cannot
+know it ended "Bob owns Phoenix" — the write has to say so, by putting Bob's `edge_id` in
+`supersedes_edge_id`. The named fact is closed the same three-column way, and only if it is
+a current fact of the same type that began earlier, about the same source — or the same
+target, for a `many` type. Anything wider would let any write, prompted by any stored
+sentence, retire any fact an agent can see. The named row is locked `FOR NO KEY UPDATE`
+before it is checked, after the source node, so two writers closing one fact cannot both
+win and the second is told it is gone.
 
 `recorded_at` is server-set and ignores anything the caller supplies.
 
@@ -673,7 +689,10 @@ it passes its tests.
    per-request under `2026-07-28` without any session. Never from an argument.
 9. **No agent-reachable erasure.** No delete, no archive, no merge tool. Proof text is
    untrusted, and a destructive operation an agent can trigger is an erasure primitive
-   handed to prompt injection.
+   handed to prompt injection. A write can *close* an older fact — by cardinality, or by
+   naming it in `supersedes_edge_id` — but closing keeps the row, dates its end and points
+   at the write that did it, and naming reaches only a current, older fact of the same type
+   about the same entity.
 10. **Nothing is logged that could be a credential.** No token, no `Authorization` value,
     no `proof_excerpt`. The HTTP trace layer records method, path, status and latency, and
     deliberately no headers.

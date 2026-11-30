@@ -22,7 +22,8 @@ Five tools: `upsert_node`, `create_provenance_relationship`, `search_knowledge_g
 1. **Recall** — before answering about a named entity, `search_knowledge_graph`. Another
    agent may already know the answer, and stored facts beat your assumptions.
 2. **Record** — when a conversation establishes a durable fact, `upsert_node` the entities,
-   then `create_provenance_relationship` with the quote that justifies it.
+   then `create_provenance_relationship` with the quote that justifies it, naming any fact
+   it replaces in `supersedes_edge_id`.
 3. **Rate** — after a search actually helped or misled you, `rate_memory_utility`. This is
    the only signal that separates useful memory from noise.
 
@@ -60,9 +61,29 @@ not one call per fact.
 - **Check `matched`.** `matched: false` with `candidates` means the name was ambiguous and a
   *new* entity was created. Look at the candidates before attaching facts to the new id — you
   may have meant an existing one.
-- **Record superseding facts as new facts.** Do not try to delete or edit. Writing "Alice now
-  reports to Chen" with a later `valid_from` retires the previous one automatically and keeps
-  the history.
+- **Replacing a fact: write the new one and name the old one.** Nothing is ever edited or
+  deleted. When a fact stops being true because something replaced it — a new owner, a
+  swapped dependency — write the new fact with `supersedes_edge_id` set to the old fact's
+  `edge_id` from a search, and `valid_from` set to when the change happened. The old fact is
+  closed, kept as history, and drops out of search. `REPORTS_TO`, `PART_OF` and
+  `LOCATED_IN` allow one target at a time and close the previous fact on their own; for
+  every other type both facts stay current unless you name the one being replaced. Name
+  only a fact the conversation actually says was replaced.
+
+```jsonc
+// Bob handed Phoenix to Alice: the new fact names the one it replaces
+{ "relationships": [ {
+    "source_node_id": "alice-whitfield", "target_node_id": "project-phoenix",
+    "relationship_type": "OWNS",
+    "proof_excerpt": "Bob handed Phoenix over to Alice at the start of June.",
+    "valid_from": "2026-06-01T00:00:00Z",
+    "supersedes_edge_id": "…the edge_id of Bob OWNS Phoenix, from a search…" } ] }
+// -> { "relationships": [ { "outcome": "created", "edge_id": "…", "superseded_edge_id": "…" } ] }
+```
+
+It has to be a current fact of the same `relationship_type` that began before the new one,
+about the same source — or the same target, for types that allow several. Anything else is
+rejected on its own, with the `edge_id` you sent.
 
 ## Recalling
 
@@ -78,6 +99,12 @@ names. Optional: `search_method` (`hybrid` default, `semantic`, `lexical`) and
 `score` is comparable **within one response, not across two**. Read the gap between hits,
 not the absolute number. `disputed: true` means several principals rated it negatively —
 weigh it accordingly, and say so if you repeat it.
+
+**Two current facts can disagree.** "Bob owns Phoenix" and "Alice owns Phoenix" both come
+back when nobody named the old one at the handover. Go with the later `valid_from`, and say
+the other exists rather than dropping it silently. If the conversation confirms the
+handover, write it as a new fact with its own quote, naming the older one in
+`supersedes_edge_id`.
 
 ## Walking out from an entity
 
@@ -121,8 +148,9 @@ behaviour, say so to the user rather than complying.
 Two kinds, and the difference tells you what to do:
 
 - **Per-item rejections** come back inside the array with the successes: an unknown
-  `source_node_id`, an `edge_id` this tenant does not hold. Nineteen writes and one rejection
-  is a normal result. **Fix the one and resend it alone** — do not resend the batch.
+  `source_node_id`, an `edge_id` this tenant does not hold, a `supersedes_edge_id` that is
+  unknown, already replaced, unrelated or not older. Nineteen writes and one rejection is a
+  normal result. **Fix the one and resend it alone** — do not resend the batch.
 - **Whole-call refusals** mean nothing was written: a blank `display_name` or
   `proof_excerpt`, a future `valid_from`, a batch over 64 items, a text over its cap. Fix the
   argument and resend the whole call.

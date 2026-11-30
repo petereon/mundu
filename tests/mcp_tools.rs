@@ -87,6 +87,7 @@ fn relationship(
         relationship_type: relationship_type.to_string(),
         proof_excerpt: proof_excerpt.to_string(),
         valid_from: None,
+        supersedes_edge_id: None,
     }
 }
 
@@ -355,7 +356,8 @@ async fn one_unknown_endpoint_fails_alone_and_its_siblings_are_committed() {
 
     assert_eq!(*reason, RejectionReason::UnknownTargetNode);
     assert_eq!(
-        node_id, "bob-nkemelou",
+        node_id.as_deref(),
+        Some("bob-nkemelou"),
         "the rejection quotes the id exactly as the caller wrote it"
     );
     assert!(
@@ -1364,4 +1366,118 @@ async fn a_legitimately_short_proof_excerpt_is_accepted() {
             "`{proof}` should have been written: {written:#?}"
         );
     }
+}
+
+/// The agent's side of naming a replacement: the id it passes is one a search
+/// handed it, the report says what was closed, and the next search no longer
+/// offers the old owner. A rejection names the edge it is about, because there
+/// is no node to name.
+#[tokio::test]
+async fn a_fact_named_as_replaced_drops_out_of_search() {
+    let tools = tools().await;
+    let tenant = fresh_tenant(&tools, "relationship-replaces").await;
+    let caller = principal(&tenant, "agent-a");
+    seed_nodes(
+        &tools,
+        &caller,
+        &["Alice Whitfield", "Bob Nkemelu", "Project Phoenix"],
+    )
+    .await;
+
+    let written = tools
+        .create_provenance_relationship(
+            &caller,
+            Some("acme-agent/2.1"),
+            CreateRelationshipInput {
+                relationships: vec![RelationshipSpec {
+                    valid_from: Some(Utc.with_ymd_and_hms(2025, 1, 6, 9, 0, 0).unwrap()),
+                    ..relationship(
+                        "bob-nkemelu",
+                        "project-phoenix",
+                        "OWNS",
+                        "Bob Nkemelu owns Project Phoenix end to end",
+                    )
+                }],
+            },
+        )
+        .await
+        .expect("seeding a relationship should succeed");
+    let bobs = edge_id_of(&written[0]);
+
+    let reports = tools
+        .create_provenance_relationship(
+            &caller,
+            Some("acme-agent/2.1"),
+            CreateRelationshipInput {
+                relationships: vec![
+                    RelationshipSpec {
+                        valid_from: Some(Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap()),
+                        supersedes_edge_id: Some(bobs),
+                        ..relationship(
+                            "alice-whitfield",
+                            "project-phoenix",
+                            "OWNS",
+                            "Bob handed Project Phoenix over to Alice Whitfield in June",
+                        )
+                    },
+                    RelationshipSpec {
+                        supersedes_edge_id: Some(bobs),
+                        ..relationship(
+                            "alice-whitfield",
+                            "project-phoenix",
+                            "OWNS",
+                            "Alice Whitfield owns Project Phoenix now",
+                        )
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("a rejected item is still a successful call");
+
+    let RelationshipReport::Created {
+        edge_id: alices,
+        superseded_edge_id,
+    } = &reports[0]
+    else {
+        panic!("the new owner should be written as current: {reports:#?}");
+    };
+    assert_eq!(*superseded_edge_id, Some(bobs));
+
+    let RelationshipReport::Rejected {
+        reason,
+        node_id,
+        edge_id,
+        ..
+    } = &reports[1]
+    else {
+        panic!("closing the same fact twice should be rejected: {reports:#?}");
+    };
+    assert_eq!(*reason, RejectionReason::SupersededEdgeNotCurrent);
+    assert_eq!(
+        *edge_id,
+        Some(bobs),
+        "the rejection names the edge it is about"
+    );
+    assert_eq!(*node_id, None, "and no node, because it is not about one");
+
+    let hits = tools
+        .search_knowledge_graph(
+            &caller,
+            SearchInput {
+                query: "who owns Project Phoenix?".to_string(),
+                ..SearchInput::default()
+            },
+        )
+        .await
+        .expect("searching should succeed");
+
+    assert!(
+        hits.iter().any(|hit| hit.edge_id == *alices),
+        "the new owner is findable: {hits:#?}"
+    );
+    assert!(
+        hits.iter().all(|hit| hit.edge_id != bobs),
+        "the closed fact no longer comes back: {hits:#?}"
+    );
 }

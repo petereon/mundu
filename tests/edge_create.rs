@@ -997,6 +997,7 @@ async fn recorded_at_is_server_set_and_ignores_the_timestamps_a_caller_supplies(
             relationship_type: "REPORTS_TO".to_string(),
             proof_excerpt: "Alice reported to Bob from March 2019".to_string(),
             valid_from: Some(claimed),
+            supersedes_edge_id: None,
         },
         &anonymous(),
     )
@@ -1256,5 +1257,574 @@ async fn an_unevidenced_proof_excerpt_is_refused_before_any_sibling_commits() {
     assert!(
         edges_of(store, &tenant).await.is_empty(),
         "the sibling must not have committed under a call that reports failure"
+    );
+}
+
+/// `input`, naming the older fact it replaces.
+fn replacing(superseded: Uuid, input: EdgeInput) -> EdgeInput {
+    EdgeInput {
+        supersedes_edge_id: Some(superseded),
+        ..input
+    }
+}
+
+/// `OWNS` is `many`: a person can own several things, so a second owner of
+/// Phoenix sits beside the first unless the write says otherwise. Naming the
+/// old fact is how it says otherwise, and the old fact is closed exactly the way
+/// cardinality closes one: no longer current, ended when the new one began, and
+/// pointing at what replaced it.
+#[tokio::test]
+async fn naming_an_older_fact_closes_it_even_when_the_type_allows_several() {
+    let store = &store().await;
+    let tenant = fresh_tenant(store, "named-supersedes-many").await;
+    seed_nodes(store, &tenant, &["Alice", "Bob", "Phoenix"]).await;
+
+    let bobs = written_id(
+        &create_one(
+            store,
+            &tenant,
+            EdgeInput::with_valid_from(
+                "bob",
+                "phoenix",
+                "OWNS",
+                "Bob owns Phoenix end to end",
+                instant(2025, 1, 6),
+            ),
+            &anonymous(),
+        )
+        .await,
+    );
+
+    let outcome = create_one(
+        store,
+        &tenant,
+        replacing(
+            bobs,
+            EdgeInput::with_valid_from(
+                "alice",
+                "phoenix",
+                "OWNS",
+                "Bob handed Phoenix over to Alice at the start of June",
+                instant(2026, 6, 1),
+            ),
+        ),
+        &anonymous(),
+    )
+    .await;
+
+    let EdgeOutcome::Created {
+        edge_id: alices,
+        superseded_edge_id,
+    } = &outcome
+    else {
+        panic!("expected the new owner to be written as current, got {outcome:?}");
+    };
+    assert_eq!(
+        superseded_edge_id.as_ref(),
+        Some(&bobs),
+        "the caller has to be told which fact this closed"
+    );
+
+    let edges = edges_of(store, &tenant).await;
+    assert_eq!(edges.len(), 2, "closing a fact keeps it: {edges:#?}");
+
+    let closed = row_with(&edges, bobs);
+    assert_eq!(closed.status, "superseded");
+    assert_eq!(
+        closed.valid_until,
+        Some(instant(2026, 6, 1)),
+        "the old fact stopped holding when the new one started"
+    );
+    assert_eq!(closed.superseded_by_edge_id, Some(*alices));
+
+    let current = row_with(&edges, *alices);
+    assert_eq!(current.status, "active");
+    assert_eq!(current.valid_until, None);
+    assert_eq!(current.superseded_by_edge_id, None);
+}
+
+/// An `edge_id` is a question about the database, so a bad one is an answer
+/// about its own item rather than a failed call. And another tenant's edge has
+/// to get the same answer as one that never existed: anything but "unknown"
+/// would confirm the id is live somewhere, and closing it would retire another
+/// customer's fact on the strength of a write they never saw.
+#[tokio::test]
+async fn naming_a_fact_this_tenant_does_not_hold_fails_only_that_item() {
+    let store = &store().await;
+    let acme = fresh_tenant(store, "named-unknown-acme").await;
+    let globex = fresh_tenant(store, "named-unknown-globex").await;
+    for tenant in [&acme, &globex] {
+        seed_nodes(store, tenant, &["Alice", "Bob", "Phoenix"]).await;
+    }
+
+    let theirs = written_id(
+        &create_one(
+            store,
+            &globex,
+            EdgeInput::new("bob", "phoenix", "OWNS", "Bob owns Phoenix"),
+            &anonymous(),
+        )
+        .await,
+    );
+
+    let outcomes = store
+        .create_edges(
+            &acme,
+            &[
+                replacing(
+                    theirs,
+                    EdgeInput::new("alice", "phoenix", "OWNS", "Alice took Phoenix over"),
+                ),
+                EdgeInput::new("alice", "bob", "REPORTS_TO", "Alice reports to Bob"),
+            ],
+            &embedder(),
+            &anonymous(),
+        )
+        .await
+        .expect("a batch with one bad item is still a successful call");
+
+    assert_eq!(
+        outcomes[0],
+        EdgeOutcome::Rejected {
+            reason: EdgeRejection::UnknownSupersededEdge { edge_id: theirs }
+        }
+    );
+    assert!(
+        matches!(outcomes[1], EdgeOutcome::Created { .. }),
+        "its sibling is unaffected: {outcomes:?}"
+    );
+
+    let mine = edges_of(store, &acme).await;
+    assert_eq!(mine.len(), 1, "the rejected item wrote nothing: {mine:#?}");
+
+    let neighbour = edges_of(store, &globex).await;
+    assert_eq!(
+        neighbour[0].status, "active",
+        "another tenant's fact must not be closable from here"
+    );
+    assert_eq!(neighbour[0].superseded_by_edge_id, None);
+}
+
+/// A closed fact already has an end and a successor. Closing it again would
+/// overwrite both, and the audit trail would forget the write that actually
+/// retired it, so the second writer is told the fact is gone instead.
+#[tokio::test]
+async fn a_fact_that_was_already_replaced_cannot_be_replaced_again() {
+    let store = &store().await;
+    let tenant = fresh_tenant(store, "named-twice").await;
+    seed_nodes(store, &tenant, &["Alice", "Bob", "Carol", "Phoenix"]).await;
+
+    let bobs = written_id(
+        &create_one(
+            store,
+            &tenant,
+            EdgeInput::with_valid_from(
+                "bob",
+                "phoenix",
+                "OWNS",
+                "Bob owns Phoenix",
+                instant(2025, 1, 6),
+            ),
+            &anonymous(),
+        )
+        .await,
+    );
+
+    let alices = written_id(
+        &create_one(
+            store,
+            &tenant,
+            replacing(
+                bobs,
+                EdgeInput::with_valid_from(
+                    "alice",
+                    "phoenix",
+                    "OWNS",
+                    "Alice took Phoenix over from Bob in March",
+                    instant(2026, 3, 2),
+                ),
+            ),
+            &anonymous(),
+        )
+        .await,
+    );
+
+    let outcome = create_one(
+        store,
+        &tenant,
+        replacing(
+            bobs,
+            EdgeInput::with_valid_from(
+                "carol",
+                "phoenix",
+                "OWNS",
+                "Carol took Phoenix over from Bob in June",
+                instant(2026, 6, 1),
+            ),
+        ),
+        &anonymous(),
+    )
+    .await;
+
+    assert_eq!(
+        outcome,
+        EdgeOutcome::Rejected {
+            reason: EdgeRejection::SupersededEdgeNotCurrent { edge_id: bobs }
+        }
+    );
+
+    let edges = edges_of(store, &tenant).await;
+    assert_eq!(
+        edges.len(),
+        2,
+        "the rejected item wrote nothing: {edges:#?}"
+    );
+    assert_eq!(
+        row_with(&edges, bobs).superseded_by_edge_id,
+        Some(alices),
+        "the first closure stays on the record"
+    );
+    assert_eq!(row_with(&edges, alices).status, "active");
+}
+
+/// Naming a fact is the one way an agent can take a fact out of what search
+/// returns, and the agent fills the argument in after reading proof text other
+/// agents wrote. So it is held to its purpose: the same kind of fact, about the
+/// same thing. Anything wider lets any write, prompted by any stored sentence,
+/// retire any fact the agent can see.
+#[tokio::test]
+async fn only_a_fact_of_the_same_type_about_the_same_entity_can_be_replaced() {
+    let store = &store().await;
+    let tenant = fresh_tenant(store, "named-unrelated").await;
+    seed_nodes(store, &tenant, &["Alice", "Bob", "Phoenix", "Kafka"]).await;
+
+    let bobs = written_id(
+        &create_one(
+            store,
+            &tenant,
+            EdgeInput::with_valid_from(
+                "bob",
+                "phoenix",
+                "OWNS",
+                "Bob owns Phoenix",
+                instant(2025, 1, 6),
+            ),
+            &anonymous(),
+        )
+        .await,
+    );
+
+    let outcomes = store
+        .create_edges(
+            &tenant,
+            &[
+                // Same entities, different kind of fact.
+                replacing(
+                    bobs,
+                    EdgeInput::new("alice", "phoenix", "USES", "Alice uses Phoenix daily"),
+                ),
+                // Same kind of fact, about something else entirely.
+                replacing(
+                    bobs,
+                    EdgeInput::new("alice", "kafka", "OWNS", "Alice owns the Kafka cluster"),
+                ),
+            ],
+            &embedder(),
+            &anonymous(),
+        )
+        .await
+        .expect("rejections are per item, not a failed call");
+
+    for outcome in &outcomes {
+        assert_eq!(
+            *outcome,
+            EdgeOutcome::Rejected {
+                reason: EdgeRejection::SupersededEdgeUnrelated { edge_id: bobs }
+            }
+        );
+    }
+
+    let edges = edges_of(store, &tenant).await;
+    assert_eq!(edges.len(), 1, "neither item wrote anything: {edges:#?}");
+    assert_eq!(edges[0].status, "active");
+}
+
+/// Supersession is ordered by `valid_from` everywhere else in this module, and
+/// naming a fact does not change that. A fact cannot end before it began, and
+/// one claiming the same instant says nothing about which came first, which is
+/// the tie the cardinality rule settles in the incumbent's favour.
+#[tokio::test]
+async fn only_an_older_fact_can_be_replaced() {
+    let store = &store().await;
+    let tenant = fresh_tenant(store, "named-not-older").await;
+    seed_nodes(store, &tenant, &["Alice", "Bob", "Carol", "Phoenix"]).await;
+
+    let bobs = written_id(
+        &create_one(
+            store,
+            &tenant,
+            EdgeInput::with_valid_from(
+                "bob",
+                "phoenix",
+                "OWNS",
+                "Bob owns Phoenix",
+                instant(2026, 6, 1),
+            ),
+            &anonymous(),
+        )
+        .await,
+    );
+
+    let outcomes = store
+        .create_edges(
+            &tenant,
+            &[
+                replacing(
+                    bobs,
+                    EdgeInput::with_valid_from(
+                        "alice",
+                        "phoenix",
+                        "OWNS",
+                        "Alice owned Phoenix in early 2025",
+                        instant(2025, 1, 6),
+                    ),
+                ),
+                replacing(
+                    bobs,
+                    EdgeInput::with_valid_from(
+                        "carol",
+                        "phoenix",
+                        "OWNS",
+                        "Carol took Phoenix on the same day",
+                        instant(2026, 6, 1),
+                    ),
+                ),
+            ],
+            &embedder(),
+            &anonymous(),
+        )
+        .await
+        .expect("rejections are per item, not a failed call");
+
+    for outcome in &outcomes {
+        assert_eq!(
+            *outcome,
+            EdgeOutcome::Rejected {
+                reason: EdgeRejection::SupersededEdgeNotOlder { edge_id: bobs }
+            }
+        );
+    }
+
+    let edges = edges_of(store, &tenant).await;
+    assert_eq!(edges.len(), 1, "neither item wrote anything: {edges:#?}");
+    assert_eq!(edges[0].status, "active");
+}
+
+/// A `one`-cardinality type already closes its subject's previous fact, and
+/// naming that same fact is what the skill tells an agent to do anyway, so the
+/// two have to agree: one closure, reported once. A different subject's fact is
+/// not a replacement at all. "Dave reports to Bob" does not end "Carol reports
+/// to Bob".
+#[tokio::test]
+async fn for_a_one_type_only_the_subjects_own_fact_can_be_named() {
+    let store = &store().await;
+    let tenant = fresh_tenant(store, "named-one-type").await;
+    seed_nodes(store, &tenant, &["Alice", "Bob", "Carol", "Dave"]).await;
+
+    let mut incumbents = Vec::new();
+    for subject in ["alice", "carol"] {
+        incumbents.push(written_id(
+            &create_one(
+                store,
+                &tenant,
+                EdgeInput::with_valid_from(
+                    subject,
+                    "bob",
+                    "REPORTS_TO",
+                    format!("{subject} reports to Bob, per the 2019 org chart"),
+                    instant(2019, 3, 1),
+                ),
+                &anonymous(),
+            )
+            .await,
+        ));
+    }
+    let (alice_to_bob, carol_to_bob) = (incumbents[0], incumbents[1]);
+
+    let outcomes = store
+        .create_edges(
+            &tenant,
+            &[
+                replacing(
+                    alice_to_bob,
+                    EdgeInput::with_valid_from(
+                        "alice",
+                        "dave",
+                        "REPORTS_TO",
+                        "Alice reports to Dave after the June reorg",
+                        instant(2024, 6, 1),
+                    ),
+                ),
+                replacing(
+                    carol_to_bob,
+                    EdgeInput::with_valid_from(
+                        "dave",
+                        "bob",
+                        "REPORTS_TO",
+                        "Dave reports to Bob after the June reorg",
+                        instant(2024, 6, 1),
+                    ),
+                ),
+            ],
+            &embedder(),
+            &anonymous(),
+        )
+        .await
+        .expect("rejections are per item, not a failed call");
+
+    let EdgeOutcome::Created {
+        edge_id: alice_to_dave,
+        superseded_edge_id,
+    } = &outcomes[0]
+    else {
+        panic!("naming the subject's own fact should be accepted: {outcomes:?}");
+    };
+    assert_eq!(superseded_edge_id.as_ref(), Some(&alice_to_bob));
+    assert_eq!(
+        outcomes[1],
+        EdgeOutcome::Rejected {
+            reason: EdgeRejection::SupersededEdgeUnrelated {
+                edge_id: carol_to_bob
+            }
+        }
+    );
+
+    let edges = edges_of(store, &tenant).await;
+    assert_eq!(edges.len(), 3, "{edges:#?}");
+    assert_eq!(
+        row_with(&edges, alice_to_bob).superseded_by_edge_id,
+        Some(*alice_to_dave)
+    );
+    assert_eq!(row_with(&edges, carol_to_bob).status, "active");
+}
+
+/// Two agents closing the same fact at once. Unserialised, both read it as
+/// current, both write, and the second `UPDATE` silently re-points the closed
+/// fact at its own successor: the first closure vanishes from the audit trail
+/// with no error anywhere. Staged for real, the way the cardinality race is: a
+/// blocker holds the fact's row, both writers are confirmed parked behind it,
+/// then it lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_writers_naming_the_same_fact_close_it_once() {
+    let store = store().await;
+    let tenant = fresh_tenant(&store, "named-concurrent").await;
+    seed_nodes(&store, &tenant, &["Alice", "Bob", "Carol", "Phoenix"]).await;
+
+    let bobs = written_id(
+        &create_one(
+            &store,
+            &tenant,
+            EdgeInput::with_valid_from(
+                "bob",
+                "phoenix",
+                "OWNS",
+                "Bob owns Phoenix",
+                instant(2025, 1, 6),
+            ),
+            &anonymous(),
+        )
+        .await,
+    );
+
+    let mut blocker = store
+        .pool()
+        .begin()
+        .await
+        .expect("opening the blocking transaction should succeed");
+
+    let (blocker_pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("reading the backend pid should succeed");
+
+    sqlx::query("SELECT edge_id FROM edge WHERE tenant_id = $1 AND edge_id = $2 FOR UPDATE")
+        .bind(&tenant)
+        .bind(bobs)
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("locking the named fact should succeed");
+
+    let writers: Vec<_> = ["alice", "carol"]
+        .into_iter()
+        .map(|owner| {
+            let store = store.clone();
+            let tenant = tenant.clone();
+
+            tokio::spawn(async move {
+                store
+                    .create_edges(
+                        &tenant,
+                        &[replacing(
+                            bobs,
+                            EdgeInput::with_valid_from(
+                                owner,
+                                "phoenix",
+                                "OWNS",
+                                format!("{owner} took Phoenix over from Bob"),
+                                instant(2026, 6, 1),
+                            ),
+                        )],
+                        &embedder(),
+                        &anonymous(),
+                    )
+                    .await
+            })
+        })
+        .collect();
+
+    wait_until_blocked(&store, blocker_pid, 2).await;
+
+    blocker
+        .rollback()
+        .await
+        .expect("releasing the blocking transaction should succeed");
+
+    let mut outcomes = Vec::new();
+    for writer in writers {
+        outcomes.extend(
+            writer
+                .await
+                .expect("neither writer should panic")
+                .expect("neither writer should fail"),
+        );
+    }
+
+    let winners: Vec<Uuid> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            EdgeOutcome::Created {
+                edge_id,
+                superseded_edge_id: Some(closed),
+            } if *closed == bobs => Some(*edge_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one writer closes it: {outcomes:?}"
+    );
+    assert!(
+        outcomes.contains(&EdgeOutcome::Rejected {
+            reason: EdgeRejection::SupersededEdgeNotCurrent { edge_id: bobs }
+        }),
+        "the other is told it was already closed: {outcomes:?}"
+    );
+
+    let edges = edges_of(&store, &tenant).await;
+    assert_eq!(
+        row_with(&edges, bobs).superseded_by_edge_id,
+        Some(winners[0]),
+        "the closed fact points at the write that actually closed it"
     );
 }

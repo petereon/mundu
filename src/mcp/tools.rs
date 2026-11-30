@@ -507,6 +507,18 @@ pub struct RelationshipSpec {
     /// `valid_from` is what decides which of two conflicting facts is current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_from: Option<DateTime<Utc>>,
+    /// The `edge_id` of an older fact this one replaces — the previous owner,
+    /// the dependency that was swapped out — quoted from a search or explore
+    /// answer. That fact is closed, not deleted: it stops holding at this
+    /// fact's `valid_from`, points here as its successor, and no longer comes
+    /// back from search.
+    ///
+    /// It has to be a current fact of the same relationship type that began
+    /// before this one, about the same source, or about the same target where
+    /// the type allows several targets at once. Leave it out when both facts
+    /// are still true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_edge_id: Option<Uuid>,
 }
 
 impl RelationshipSpec {
@@ -517,6 +529,7 @@ impl RelationshipSpec {
             relationship_type: self.relationship_type.clone(),
             proof_excerpt: self.proof_excerpt.clone(),
             valid_from: self.valid_from,
+            supersedes_edge_id: self.supersedes_edge_id,
         }
     }
 }
@@ -532,8 +545,9 @@ pub enum RelationshipReport {
     Created {
         /// The handle for this fact. Quote it to `rate_memory_utility`.
         edge_id: Uuid,
-        /// The fact this one retired, when the relationship type allows only
-        /// one target at a time.
+        /// The fact this one closed: the one named in `supersedes_edge_id`, or
+        /// the previous one when the relationship type allows only one target
+        /// at a time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         superseded_edge_id: Option<Uuid>,
     },
@@ -550,8 +564,14 @@ pub enum RelationshipReport {
     /// unaffected — resend this one alone once it is corrected.
     Rejected {
         reason: RejectionReason,
-        /// The id exactly as it was sent.
-        node_id: String,
+        /// The node id exactly as it was sent, when the item named an entity
+        /// this memory does not hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+        /// The `supersedes_edge_id` exactly as it was sent, when that is what
+        /// the item got wrong.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_id: Option<Uuid>,
         /// Ids that may have been meant, so the item can be corrected without
         /// another search.
         suggestions: Vec<NodeSuggestionReport>,
@@ -578,13 +598,16 @@ impl RelationshipReport {
                 superseded_by_edge_id,
                 valid_until,
             },
-            EdgeOutcome::Rejected {
-                reason:
-                    EdgeRejection::UnknownEndpoint {
-                        endpoint,
-                        node_id,
-                        suggestions,
-                    },
+            EdgeOutcome::Rejected { reason } => Self::rejected(reason),
+        }
+    }
+
+    fn rejected(rejection: EdgeRejection) -> Self {
+        let (reason, edge_id, message) = match rejection {
+            EdgeRejection::UnknownEndpoint {
+                endpoint,
+                node_id,
+                suggestions,
             } => {
                 let reason = match endpoint {
                     Endpoint::Source => RejectionReason::UnknownSourceNode,
@@ -596,13 +619,55 @@ impl RelationshipReport {
                      or call upsert_node for it first"
                 );
 
-                Self::Rejected {
+                return Self::Rejected {
                     reason,
-                    node_id,
+                    node_id: Some(node_id),
+                    edge_id: None,
                     suggestions: suggestions.iter().map(NodeSuggestionReport::of).collect(),
                     message,
-                }
+                };
             }
+            EdgeRejection::UnknownSupersededEdge { edge_id } => (
+                RejectionReason::UnknownSupersededEdge,
+                edge_id,
+                format!(
+                    "no fact `{edge_id}` in this memory; quote an edge_id from a \
+                     search_knowledge_graph or explore_entity answer"
+                ),
+            ),
+            EdgeRejection::SupersededEdgeNotCurrent { edge_id } => (
+                RejectionReason::SupersededEdgeNotCurrent,
+                edge_id,
+                format!(
+                    "fact `{edge_id}` was already replaced, so there is nothing current \
+                     for this one to close; search again for the fact that holds now"
+                ),
+            ),
+            EdgeRejection::SupersededEdgeUnrelated { edge_id } => (
+                RejectionReason::SupersededEdgeUnrelated,
+                edge_id,
+                format!(
+                    "fact `{edge_id}` is not the same kind of fact about the same thing; \
+                     it needs the same relationship_type and the same source_node_id, \
+                     or the same target_node_id where the type allows several targets"
+                ),
+            ),
+            EdgeRejection::SupersededEdgeNotOlder { edge_id } => (
+                RejectionReason::SupersededEdgeNotOlder,
+                edge_id,
+                format!(
+                    "fact `{edge_id}` began at or after this fact's valid_from; \
+                     set valid_from to when the change happened"
+                ),
+            ),
+        };
+
+        Self::Rejected {
+            reason,
+            node_id: None,
+            edge_id: Some(edge_id),
+            suggestions: Vec::new(),
+            message,
         }
     }
 }
@@ -615,6 +680,14 @@ pub enum RejectionReason {
     UnknownSourceNode,
     /// `target_node_id` names nothing in this memory.
     UnknownTargetNode,
+    /// `supersedes_edge_id` names no fact in this memory.
+    UnknownSupersededEdge,
+    /// The fact `supersedes_edge_id` names was already replaced.
+    SupersededEdgeNotCurrent,
+    /// The fact it names is another relationship type, or about other entities.
+    SupersededEdgeUnrelated,
+    /// The fact it names began at or after this fact's `valid_from`.
+    SupersededEdgeNotOlder,
 }
 
 /// An id the caller may have meant.

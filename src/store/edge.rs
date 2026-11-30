@@ -22,6 +22,8 @@ pub struct EdgeInput {
     pub proof_excerpt: String,
     /// When the fact began to hold in the world. Defaults to now.
     pub valid_from: Option<DateTime<Utc>>,
+    /// An older fact this one replaces, closed rather than deleted.
+    pub supersedes_edge_id: Option<Uuid>,
 }
 
 impl EdgeInput {
@@ -37,6 +39,7 @@ impl EdgeInput {
             relationship_type: relationship_type.into(),
             proof_excerpt: proof_excerpt.into(),
             valid_from: None,
+            supersedes_edge_id: None,
         }
     }
 
@@ -65,7 +68,8 @@ pub enum EdgeOutcome {
     /// Written, and current.
     Created {
         edge_id: Uuid,
-        /// The edge this one retired, when the type is `one`-cardinality.
+        /// The edge this one retired: the one `supersedes_edge_id` named, or the
+        /// incumbent of a `one`-cardinality type.
         superseded_edge_id: Option<Uuid>,
     },
     /// Written as history that is already closed: an older fact that arrived
@@ -93,6 +97,14 @@ pub enum EdgeRejection {
         /// of sending the same batch again.
         suggestions: Vec<NodeSuggestion>,
     },
+    /// `supersedes_edge_id` names an edge this tenant does not hold.
+    UnknownSupersededEdge { edge_id: Uuid },
+    /// The edge it names was already closed.
+    SupersededEdgeNotCurrent { edge_id: Uuid },
+    /// The edge it names is another type, or about other nodes.
+    SupersededEdgeUnrelated { edge_id: Uuid },
+    /// The edge it names began at or after this input's `valid_from`.
+    SupersededEdgeNotOlder { edge_id: Uuid },
 }
 
 /// Which end of an edge a rejection is about.
@@ -196,8 +208,8 @@ impl Store {
             let edge_id = Uuid::new_v4();
 
             // Only a `one`-cardinality type has an incumbent to displace. A
-            // `many` type never supersedes: "A uses B" and "A uses C" are both
-            // legitimately true at once.
+            // `many` type never supersedes implicitly: "A uses B" and "A uses C"
+            // are both legitimately true at once.
             let incumbent = if resolved.single_valued {
                 // Taken *before* the incumbent is read, and released only by
                 // the commit below. Two agents asserting Alice's manager at the
@@ -223,6 +235,29 @@ impl Store {
                 .await?
             } else {
                 None
+            };
+
+            // After the source-node lock, never before, so a writer that takes
+            // both locks always takes them in the same order.
+            let named = match input.supersedes_edge_id {
+                None => None,
+                Some(named) => match replaceable(
+                    &mut transaction,
+                    tenant,
+                    named,
+                    (&source_node_id, &target_node_id),
+                    resolved,
+                    valid_from,
+                )
+                .await?
+                {
+                    Ok(()) => Some(named),
+                    Err(reason) => {
+                        transaction.rollback().await?;
+                        outcomes.push(EdgeOutcome::Rejected { reason });
+                        continue;
+                    }
+                },
             };
 
             let placement = place(valid_from, &target_node_id, incumbent.as_ref());
@@ -270,9 +305,20 @@ impl Store {
                 supersede(&mut transaction, tenant, displaced, valid_from, edge_id).await?;
             }
 
+            // A `one` type has usually just closed the named fact itself, and a
+            // fact closes once.
+            if let Some(named) = named
+                && placement
+                    != (Placement::Current {
+                        displaced: Some(named),
+                    })
+            {
+                supersede(&mut transaction, tenant, named, valid_from, edge_id).await?;
+            }
+
             transaction.commit().await?;
 
-            outcomes.push(placement.into_outcome(edge_id));
+            outcomes.push(placement.into_outcome(edge_id, named));
         }
 
         Ok(outcomes)
@@ -422,11 +468,11 @@ impl Placement {
         }
     }
 
-    fn into_outcome(self, edge_id: Uuid) -> EdgeOutcome {
+    fn into_outcome(self, edge_id: Uuid, named: Option<Uuid>) -> EdgeOutcome {
         match self {
             Self::Current { displaced } => EdgeOutcome::Created {
                 edge_id,
-                superseded_edge_id: displaced,
+                superseded_edge_id: named.or(displaced),
             },
             Self::Closed {
                 successor,
@@ -655,6 +701,59 @@ async fn active_edge(
         valid_from,
         target_node_id,
     }))
+}
+
+/// Whether the fact a caller named in `supersedes_edge_id` is one this input
+/// may close, or what to tell the caller instead.
+///
+/// Held to the same kind of fact about the same thing: same type, same source,
+/// or same target where the type allows several. Naming a fact is the one way
+/// an agent takes a fact out of search, filled in after reading proof text
+/// other agents wrote, so anything wider would let any write retire any fact
+/// the agent can see. A `one` type is single-valued on its source, so only the
+/// source's own fact counts: "Dave reports to Bob" does not end "Carol reports
+/// to Bob".
+///
+/// Locked `FOR NO KEY UPDATE` before it is checked, for the reason
+/// [`lock_source_node`] takes its lock: unserialised, two writers naming one
+/// fact both see it current, and the second `UPDATE` silently re-points the
+/// first's closure at itself. The row is read with no `status` filter, because
+/// a writer that waited re-reads it once the lock is free, and a filter would
+/// turn "already replaced" into "unknown".
+async fn replaceable(
+    connection: &mut sqlx::PgConnection,
+    tenant: &str,
+    named: Uuid,
+    (source_node_id, target_node_id): (&str, &str),
+    resolved: &ResolvedType,
+    valid_from: DateTime<Utc>,
+) -> Result<Result<(), EdgeRejection>, StoreError> {
+    let row: Option<(String, String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT status::text, relationship_type, source_node_id, target_node_id, valid_from \
+         FROM edge WHERE tenant_id = $1 AND edge_id = $2 \
+         FOR NO KEY UPDATE",
+    )
+    .bind(tenant)
+    .bind(named)
+    .fetch_optional(connection)
+    .await?;
+
+    let Some((status, relationship_type, source, target, began)) = row else {
+        return Ok(Err(EdgeRejection::UnknownSupersededEdge { edge_id: named }));
+    };
+
+    let same_thing =
+        source == source_node_id || (!resolved.single_valued && target == target_node_id);
+
+    Ok(if status != "active" {
+        Err(EdgeRejection::SupersededEdgeNotCurrent { edge_id: named })
+    } else if relationship_type != resolved.coerced.canonical || !same_thing {
+        Err(EdgeRejection::SupersededEdgeUnrelated { edge_id: named })
+    } else if began >= valid_from {
+        Err(EdgeRejection::SupersededEdgeNotOlder { edge_id: named })
+    } else {
+        Ok(())
+    })
 }
 
 /// Retires `edge_id`, recording when it stopped holding and what replaced it.

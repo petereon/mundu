@@ -195,6 +195,13 @@ impl MunduTools {
     /// AUTHORED_BY, LOCATED_IN, PREFERS, RELATED_TO. An unfamiliar type is
     /// matched onto the closest of these where one fits.
     ///
+    /// Facts are never edited or deleted. When a new fact replaces an older one
+    /// — a new owner, a swapped dependency — put the older fact's `edge_id`
+    /// from a search in `supersedes_edge_id`: it is closed, kept as history, and
+    /// stops coming back from search. REPORTS_TO, PART_OF and LOCATED_IN allow
+    /// one target at a time and close the previous fact on their own; for every
+    /// other type, both facts stay current unless the old one is named.
+    ///
     /// Items are recorded independently: one that names an unknown entity is
     /// reported on its own and does not affect the rest of the batch.
     ///

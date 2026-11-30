@@ -134,6 +134,7 @@ fn the_input_schemas_name_the_arguments_each_tool_takes() {
                 "relationship_type",
                 "proof_excerpt",
                 "valid_from",
+                "supersedes_edge_id",
             ],
         ),
         (

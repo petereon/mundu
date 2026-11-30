@@ -112,6 +112,7 @@ async fn seed_edges(tools: &Tools, caller: &Principal, edges: &[(&str, &str, &st
                         relationship_type: (*kind).to_string(),
                         proof_excerpt: (*proof).to_string(),
                         valid_from: None,
+                        supersedes_edge_id: None,
                     })
                     .collect(),
             },
@@ -139,6 +140,7 @@ async fn write_edges(
                         relationship_type: kind.clone(),
                         proof_excerpt: proof.clone(),
                         valid_from: None,
+                        supersedes_edge_id: None,
                     })
                     .collect(),
             },
